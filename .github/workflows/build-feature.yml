@@ -1,0 +1,70 @@
+# Builds a portable mRemoteNG (x64, .NET runtime included) for feature branches and attaches it to the
+# run as a downloadable artifact. No release is published. Steps follow Build_mR-NB.yml.
+name: Build feature branch
+
+on:
+  push:
+    branches:
+      - 'feature/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - uses: microsoft/setup-msbuild@v3
+        with:
+          msbuild-architecture: x64
+
+      - name: Point MSBuild at the .NET 11 SDK
+        shell: pwsh
+        run: |
+          $dotnetRoot = Split-Path (Get-Command dotnet).Source -Parent
+          $sdkBasePath = ((dotnet --info | Select-String '^\s*Base Path:\s*(.+)$' | Select-Object -First 1).Matches[0].Groups[1].Value).Trim()
+          "MSBUILD_EXE=$((Get-Command msbuild).Source)" >> $env:GITHUB_ENV
+          "MSBuildSDKsPath=$(Join-Path $sdkBasePath 'Sdks')" >> $env:GITHUB_ENV
+          "DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR=$dotnetRoot" >> $env:GITHUB_ENV
+          "DOTNET_ROOT=$dotnetRoot" >> $env:GITHUB_ENV
+
+      - name: Generate AssemblyInfo (T4)
+        shell: pwsh
+        run: |
+          dotnet tool install --global dotnet-t4
+          $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
+          t4 "$env:GITHUB_WORKSPACE\mRemoteNG\Properties\AssemblyInfo.tt" -P platformType=x64 -r:"$env:GITHUB_WORKSPACE\mRemoteNG\libs\Microsoft.VisualStudio.Interop.dll"
+        env:
+          PLATFORM: x64
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-x64-self-contained-nuget-${{ hashFiles('**/*.csproj', 'Directory.Packages.props') }}
+          restore-keys: ${{ runner.os }}-x64-self-contained-nuget-
+
+      - name: Build (self-contained)
+        shell: pwsh
+        run: |
+          $project = "$env:GITHUB_WORKSPACE\mRemoteNG\mRemoteNG.csproj"
+          dotnet restore $project -p:Configuration="Release Self-Contained" -p:Platform=x64 -p:SelfContained=true -p:RuntimeIdentifier=win-x64 -p:PublishReadyToRun=true
+          & "$env:MSBUILD_EXE" $project /p:Configuration="Release Self-Contained" /p:Platform=x64 /p:MSBuildEnableWorkloadResolver=false /verbosity:minimal /p:SelfContained=true /p:RuntimeIdentifier=win-x64 /p:PublishDir="$env:GITHUB_WORKSPACE\out"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE\out\mRemoteNG.exe")) { throw "mRemoteNG.exe was not produced in out\" }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mRemoteNG-x64-portable-${{ github.sha }}
+          path: out/
+          retention-days: 14
